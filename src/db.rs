@@ -1,7 +1,13 @@
-//! SQLite 持久化层：代理信誉（跨重启）+ 请求明细（token 计量 / 延迟 / TTFT）�?//!
-//! 设计约束�?//! - `Connection` 放在 `Mutex` 里同步短调用（WAL + synchronous=NORMAL），
-//!   绝不�?`.await` 持锁�?//! - `enabled = false`（`ZEN_DB` 为空串或打开失败）时所有方法安全退化为 no-op�?//!   调用方无需判空�?//! - 建表�?`CREATE TABLE IF NOT EXISTS` + `PRAGMA user_version`，后续加�?加列
-//!   �?`MIGRATIONS` 里按版本追加�?
+//! SQLite 持久化层：代理信誉（跨重启）+ 请求明细（token 计量 / 延迟 / TTFT）。
+//!
+//! 设计约束：
+//! - `Connection` 放在 `Mutex` 里同步短调用（WAL + synchronous=NORMAL），
+//!   绝不跨 `.await` 持锁。
+//! - `enabled = false`（`ZEN_DB` 为空串或打开失败）时所有方法安全退化为 no-op，
+//!   调用方无需判空。
+//! - 建表走 `CREATE TABLE IF NOT EXISTS` + `PRAGMA user_version`，后续加表/加列
+//!   在 `MIGRATIONS` 里按版本追加。
+
 use rusqlite::{params, Connection};
 use std::sync::Mutex;
 use tracing::{info, warn};
@@ -11,7 +17,8 @@ pub struct Db {
     enabled: bool,
 }
 
-/// 单条请求明细（MetricsGuard::drop 时写入）�?pub struct RequestRecord {
+/// 单条请求明细（MetricsGuard::drop 时写入）。
+pub struct RequestRecord {
     pub ts: i64,
     pub mode: String,
     pub model: String,
@@ -30,20 +37,23 @@ pub struct Db {
     pub real_usage: bool,
 }
 
-/// IP 情报富化结果（ip-api.com / proxycheck.io）�?#[derive(Clone, Default)]
+/// IP 情报富化结果（ip-api.com / proxycheck.io）。
+#[derive(Clone, Default)]
 pub struct IpInfo {
     pub country: Option<String>,
     pub country_code: Option<String>,
     pub isp: Option<String>,
     pub asn: Option<String>,
-    /// 使用场景：Wireless（普通宽�?移动�? Datacenter / VPN ...
+    /// 使用场景：Wireless（普通宽带/移动）/ Datacenter / VPN ...
     pub ip_type: Option<String>,
-    /// proxycheck.io 风险评分 0-100，越低越好；None = 未查�?    pub risk: Option<u32>,
+    /// proxycheck.io 风险评分 0-100，越低越好；None = 未查询
+    pub risk: Option<u32>,
     /// ip-api hosting 标志：true = IDC/机房 IP
     pub hosting: Option<bool>,
 }
 
-/// 从代�?URL 提取 host（IP）部分，�?IP 形式返回 None�?pub fn extract_ip(url: &str) -> Option<String> {
+/// 从代理 URL 提取 host（IP）部分，非 IP 形式返回 None。
+pub fn extract_ip(url: &str) -> Option<String> {
     let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
     let host = rest.split('/').next().unwrap_or("");
     let ip = host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host);
@@ -123,7 +133,8 @@ fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// 启动加载用的代理行�?pub struct ProxyRow {
+/// 启动加载用的代理行。
+pub struct ProxyRow {
     pub url: String,
     pub latency: f64,
     pub success_count: u32,
@@ -132,11 +143,14 @@ fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
     pub cooldown_until_unix: i64,
     pub info: IpInfo,
     pub last_used: i64,
-    /// 最近一次成功的 unix 秒（0 = 从未成功）�?    /// 代理选择的权重衰减依赖它，必须跨重启保留�?    pub last_success_unix: i64,
+    /// 最近一次成功的 unix 秒（0 = 从未成功）。
+    /// 代理选择的权重衰减依赖它，必须跨重启保留。
+    pub last_success_unix: i64,
 }
 
 impl Db {
-    /// 打开数据库；路径为空串或打开失败时退化为禁用模式（内存库，全�?no-op）�?    pub fn open(path: &str) -> Self {
+    /// 打开数据库；路径为空串或打开失败时退化为禁用模式（内存库，全部 no-op）。
+    pub fn open(path: &str) -> Self {
         if path.is_empty() {
             info!("Database disabled (ZEN_DB is empty)");
             return Self::disabled();
@@ -170,7 +184,9 @@ impl Db {
         }
     }
 
-    /// 获取连接。锁中毒（某个持锁线�?panic）时取回内部值继续用�?    /// 避免后续所�?DB 调用永久 panic�?    fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
+    /// 获取连接。锁中毒（某个持锁线程 panic）时取回内部值继续用，
+    /// 避免后续所有 DB 调用永久 panic。
+    fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -178,7 +194,8 @@ impl Db {
         self.enabled
     }
 
-    /// 新代理入�?/ 已存在的刷新延迟与活跃状态�?    pub fn upsert_proxy(&self, url: &str, latency_ms: f64, source: &str) {
+    /// 新代理入库 / 已存在的刷新延迟与活跃状态。
+    pub fn upsert_proxy(&self, url: &str, latency_ms: f64, source: &str) {
         if !self.enabled {
             return;
         }
@@ -194,14 +211,16 @@ impl Db {
         }
     }
 
-    /// 请求结果回写。kind: success / fail / rate_limit / ban / used（仅更新使用时间）�?    pub fn record_outcome(&self, url: &str, kind: &str, cooldown_until_unix: Option<i64>) {
+    /// 请求结果回写。kind: success / fail / rate_limit / ban / used（仅更新使用时间）。
+    pub fn record_outcome(&self, url: &str, kind: &str, cooldown_until_unix: Option<i64>) {
         if !self.enabled {
             return;
         }
         let now = now_secs();
         let cooldown = cooldown_until_unix.unwrap_or(0);
         // 注意：rusqlite 要求参数个数与占位符严格相等（多传报 InvalidParameterCount），
-        // 因此按分支分别绑定，不能共用一份参数�?        let result = match kind {
+        // 因此按分支分别绑定，不能共用一份参数。
+        let result = match kind {
             "success" => self.conn().execute(
                 "UPDATE proxies SET success_count = success_count + 1,
                  last_used = ?2, last_success = ?2, cooldown_until = 0 WHERE url = ?1",
@@ -232,7 +251,8 @@ impl Db {
         }
     }
 
-    /// 达到失败阈值被移除：保留历史行（信誉累积），标�?removed�?    pub fn mark_removed(&self, url: &str) {
+    /// 达到失败阈值被移除：保留历史行（信誉累积），标记 removed。
+    pub fn mark_removed(&self, url: &str) {
         if !self.enabled {
             return;
         }
@@ -244,7 +264,8 @@ impl Db {
         }
     }
 
-    /// 手动解禁：清冷却并复位失败计数（内存�?DB 一致）�?    pub fn clear_cooldown(&self, url: &str) {
+    /// 手动解禁：清冷却并复位失败计数（内存与 DB 一致）。
+    pub fn clear_cooldown(&self, url: &str) {
         if !self.enabled {
             return;
         }
@@ -256,7 +277,8 @@ impl Db {
         }
     }
 
-    /// 写入 IP 情报富化结果�?    pub fn enrich_proxy(&self, url: &str, info: &IpInfo) {
+    /// 写入 IP 情报富化结果。
+    pub fn enrich_proxy(&self, url: &str, info: &IpInfo) {
         if !self.enabled {
             return;
         }
@@ -278,7 +300,8 @@ impl Db {
         }
     }
 
-    /// 加载所�?active 代理（含信誉与富化信息），供代理池启动恢复�?    pub fn load_active_proxies(&self) -> Vec<ProxyRow> {
+    /// 加载所有 active 代理（含信誉与富化信息），供代理池启动恢复。
+    pub fn load_active_proxies(&self) -> Vec<ProxyRow> {
         if !self.enabled {
             return Vec::new();
         }
@@ -325,7 +348,8 @@ impl Db {
         }
     }
 
-    /// 导入旧版 verified_proxies.json（Vec<(url, latency)>），仅在库为空时执行�?    pub fn import_legacy_verified(&self, path: &str) -> usize {
+    /// 导入旧版 verified_proxies.json（Vec<(url, latency)>），仅在库为空时执行。
+    pub fn import_legacy_verified(&self, path: &str) -> usize {
         if !self.enabled {
             return 0;
         }
@@ -354,7 +378,8 @@ impl Db {
         n
     }
 
-    /// 写入一条请求明细。被 PERSIST_METRICS=false 时跳过（保持旧语义）�?    pub fn record_request(&self, rec: &RequestRecord) {
+    /// 写入一条请求明细。被 PERSIST_METRICS=false 时跳过（保持旧语义）。
+    pub fn record_request(&self, rec: &RequestRecord) {
         if !self.enabled || !*crate::config::PERSIST_METRICS {
             return;
         }
@@ -386,7 +411,8 @@ impl Db {
         }
     }
 
-    /// 清理过期明细（requests + upstream_probes）。days <= 0 不清理�?    pub fn prune_requests(&self, days: i64) {
+    /// 清理过期明细（requests + upstream_probes）。days <= 0 不清理。
+    pub fn prune_requests(&self, days: i64) {
         if !self.enabled || days <= 0 {
             return;
         }
@@ -404,7 +430,8 @@ impl Db {
         }
     }
 
-    /// 记录一次上游健康探测。result: ok / restricted / down�?    pub fn record_probe(&self, ts: i64, result: &str, status: Option<u16>, latency_ms: u64) {
+    /// 记录一次上游健康探测。result: ok / restricted / down。
+    pub fn record_probe(&self, ts: i64, result: &str, status: Option<u16>, latency_ms: u64) {
         if !self.enabled {
             return;
         }
@@ -417,7 +444,8 @@ impl Db {
         }
     }
 
-    /// 探测汇总：(total, ok, restricted, down)�?    pub fn probe_summary(&self, since_unix: i64) -> (i64, i64, i64, i64) {
+    /// 探测汇总：(total, ok, restricted, down)。
+    pub fn probe_summary(&self, since_unix: i64) -> (i64, i64, i64, i64) {
         if !self.enabled {
             return (0, 0, 0, 0);
         }
@@ -444,7 +472,8 @@ impl Db {
         out
     }
 
-    /// 按代理聚合请求统计（requests �?proxy_url 维度）�?    pub fn usage_proxies(&self, since_unix: i64) -> Vec<UsageProxyRow> {
+    /// 按代理聚合请求统计（requests 表 proxy_url 维度）。
+    pub fn usage_proxies(&self, since_unix: i64) -> Vec<UsageProxyRow> {
         if !self.enabled {
             return Vec::new();
         }
@@ -483,7 +512,8 @@ impl Db {
         }
     }
 
-    /// 按天聚合�?day_index, requests, success, prompt, completion, total)�?    pub fn usage_daily(&self, since_unix: i64) -> Vec<(i64, i64, i64, i64, i64, i64)> {
+    /// 按天聚合：(day_index, requests, success, prompt, completion, total)。
+    pub fn usage_daily(&self, since_unix: i64) -> Vec<(i64, i64, i64, i64, i64, i64)> {
         self.usage_agg(
             "SELECT ts/86400, COUNT(*),
                     SUM(status BETWEEN 200 AND 399),
@@ -495,7 +525,8 @@ impl Db {
         )
     }
 
-    /// 按模型聚合：(model, requests, success, prompt, completion, total, avg_latency, avg_ttft)�?    pub fn usage_models(&self, since_unix: i64) -> Vec<UsageModelRow> {
+    /// 按模型聚合：(model, requests, success, prompt, completion, total, avg_latency, avg_ttft)。
+    pub fn usage_models(&self, since_unix: i64) -> Vec<UsageModelRow> {
         if !self.enabled {
             return Vec::new();
         }
@@ -585,7 +616,8 @@ pub struct UsageProxyRow {
 mod tests {
     use super::*;
 
-    /// 每个测试用独立路径：cargo test 并行跑，共用路径会互相删库（WAL/SHM 冲突）�?    fn test_db(tag: &str) -> (Db, std::path::PathBuf) {
+    /// 每个测试用独立路径：cargo test 并行跑，共用路径会互相删库（WAL/SHM 冲突）。
+    fn test_db(tag: &str) -> (Db, std::path::PathBuf) {
         let path =
             std::env::temp_dir().join(format!("zen-test-{}-{}.db", std::process::id(), tag));
         let _ = std::fs::remove_file(&path);
@@ -606,7 +638,7 @@ mod tests {
         assert_eq!(extract_ip("http://1.2.3.4:8080").as_deref(), Some("1.2.3.4"));
         assert_eq!(extract_ip("socks5://9.10.11.12:1080").as_deref(), Some("9.10.11.12"));
         assert_eq!(extract_ip("2.3.4.5:9090").as_deref(), Some("2.3.4.5"));
-        // 域名形式 / �?IP 返回 None
+        // 域名形式 / 非 IP 返回 None
         assert_eq!(extract_ip("http://example.com:80"), None);
         assert_eq!(extract_ip("garbage"), None);
     }
@@ -671,11 +703,12 @@ mod tests {
         assert_eq!(r.info.risk, Some(75));
         assert_eq!(r.info.hosting, Some(false));
 
-        // 手动解禁：清冷却并复位失败计�?        db.clear_cooldown("http://1.2.3.4:8080");
+        // 手动解禁：清冷却并复位失败计数
+        db.clear_cooldown("http://1.2.3.4:8080");
         let rows = db.load_active_proxies();
-        assert_eq!(rows[0].cooldown_until_unix, 0, "clear_cooldown 应清掉冷�?);
+        assert_eq!(rows[0].cooldown_until_unix, 0, "clear_cooldown 应清掉冷却");
 
-        // 移除后不再加载，但行保留（重�?upsert 会复活）
+        // 移除后不再加载，但行保留（重新 upsert 会复活）
         db.mark_removed("http://1.2.3.4:8080");
         assert!(db.load_active_proxies().is_empty());
         db.upsert_proxy("http://1.2.3.4:8080", 0.4, "fetch");
@@ -690,7 +723,8 @@ mod tests {
     fn request_log_and_usage_aggregation() {
         let (db, path) = test_db("usage");
         let now = now_secs();
-        // 对齐到当�?00:01 之后，保�?4 条记录落在同一个自然日（UTC�?        let base = (now / 86400) * 86400 + 60;
+        // 对齐到当天 00:01 之后，保证 4 条记录落在同一个自然日（UTC）
+        let base = (now / 86400) * 86400 + 60;
 
         for i in 0..4 {
             db.record_request(&RequestRecord {
@@ -726,7 +760,7 @@ mod tests {
         assert_eq!(models[0].success, 3);
         assert_eq!(models[0].total_tokens, 60);
 
-        // 按代理聚合（proxy_url �?NULL 的行不计入）
+        // 按代理聚合（proxy_url 为 NULL 的行不计入）
         let by_proxy = db.usage_proxies(base - 1);
         assert_eq!(by_proxy.len(), 1);
         assert_eq!(by_proxy[0].proxy_url, "http://1.2.3.4:8080");
@@ -734,14 +768,16 @@ mod tests {
         assert_eq!(by_proxy[0].success, 3);
         assert_eq!(by_proxy[0].total_tokens, 60);
 
-        // 上游健康探测记录与汇�?        db.record_probe(now - 60, "ok", Some(200), 120);
+        // 上游健康探测记录与汇总
+        db.record_probe(now - 60, "ok", Some(200), 120);
         db.record_probe(now - 120, "down", None, 5000);
         db.record_probe(now - 180, "restricted", Some(403), 200);
         assert_eq!(db.probe_summary(now - 3600), (3, 1, 1, 1));
         assert_eq!(db.probe_summary(now - 86400 * 2), (3, 1, 1, 1));
-        assert_eq!(db.probe_summary(now), (0, 0, 0, 0), "未来窗口应为�?);
+        assert_eq!(db.probe_summary(now), (0, 0, 0, 0), "未来窗口应为空");
 
-        // 两天前插一条旧记录；prune(1�? 只应清掉它，今天�?4 条保�?        db.record_request(&RequestRecord {
+        // 两天前插一条旧记录；prune(1天) 只应清掉它，今天的 4 条保留
+        db.record_request(&RequestRecord {
             ts: now - 2 * 86400,
             mode: "anonymous".into(),
             model: "old".into(),
@@ -763,7 +799,7 @@ mod tests {
         let daily = db.usage_daily(base - 1);
         assert_eq!(daily.len(), 1, "今天的记录应保留");
         assert_eq!(daily[0].1, 4);
-        assert!(db.usage_models(0).iter().all(|m| m.model != "old"), "旧记录应被清�?);
+        assert!(db.usage_models(0).iter().all(|m| m.model != "old"), "旧记录应被清掉");
 
         cleanup(&path);
     }
