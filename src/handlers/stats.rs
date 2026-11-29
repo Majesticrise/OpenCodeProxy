@@ -67,10 +67,20 @@ pub async fn api_usage(
     let days = q.days.clamp(1, 365);
     let since = now_secs() - days * 86400;
 
-    let daily = state.db.usage_daily(since);
-    let models: Vec<_> = state
-        .db
-        .usage_models(since)
+    // ⭐ SQLite 查询是同步阻塞的，必须放到 blocking 线程池，
+    // 否则 365 天全表扫描会占住 tokio worker 线程，拖慢所有转发请求。
+    let db = state.db.clone();
+    let (daily, models_raw, proxies_raw) = tokio::task::spawn_blocking(move || {
+        (
+            db.usage_daily(since),
+            db.usage_models(since),
+            db.usage_proxies(since),
+        )
+    })
+    .await
+    .unwrap_or_default();
+
+    let models: Vec<_> = models_raw
         .iter()
         .map(|m| {
             json!({
@@ -86,9 +96,7 @@ pub async fn api_usage(
         })
         .collect();
 
-    let by_proxy: Vec<_> = state
-        .db
-        .usage_proxies(since)
+    let by_proxy: Vec<_> = proxies_raw
         .iter()
         .map(|p| {
             json!({

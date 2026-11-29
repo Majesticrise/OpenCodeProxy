@@ -40,16 +40,22 @@ async fn main() {
     let filter = env::var("RUST_LOG").unwrap_or_else(|_| config::LOG_LEVEL.to_string());
 
     // 文件日志：按天滚动写入 LOG_DIR（tracing-appender 自动建目录），保留 N 天
+    // ⭐ 必须包一层 non_blocking：rolling::daily 的 writer 是同步写盘的，
+    // 直接挂到 layer 上会让每条日志都在 tokio worker 线程上做一次磁盘 IO。
+    // _log_guard 必须活到 main 结束，drop 时才会把缓冲 flush 到磁盘。
+    let mut _log_guard = None;
     let file_layer = if config::LOG_DIR.is_empty() {
         None
     } else {
+        let (writer, guard) = tracing_appender::non_blocking(tracing_appender::rolling::daily(
+            &*config::LOG_DIR,
+            "zen.log",
+        ));
+        _log_guard = Some(guard);
         Some(
             tracing_subscriber::fmt::layer()
                 .with_ansi(false)
-                .with_writer(tracing_appender::rolling::daily(
-                    &*config::LOG_DIR,
-                    "zen.log",
-                )),
+                .with_writer(writer),
         )
     };
 

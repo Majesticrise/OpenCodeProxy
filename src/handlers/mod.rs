@@ -112,6 +112,11 @@ pub async fn health(State(state): State<AppState>) -> impl IntoResponse {
         "has_api_key": settings.api_key.is_some(),
         "proxies": { "total": total, "available": available, "proven": proven, "fetching": fetching },
         "upstream": upstream,
-        "metrics": { "success_rate_1h": snapshot.success_rate, "p95_latency_1h": snapshot.p95_latency },
+        "metrics": {
+            // 最近 1 小时窗口口径（与 /api/metrics 的累计 success_rate 不同）
+            "success_rate_1h": snapshot.success_rate_window,
+            "p95_latency_1h": snapshot.p95_latency,
+            "success_rate_total": snapshot.success_rate,
+        },
     }))
 }

@@ -1,5 +1,5 @@
 use crate::{
-    config::{OPENCODE_UA, VALIDATE_TARGET},
+    config::{OPENCODE_UA, ZEN_UPSTREAM},
     state::{AppState, UpstreamCache},
 };
 use axum::{extract::State, response::IntoResponse, Json};
@@ -12,7 +12,9 @@ fn impersonate() -> wreq_util::Profile {
 }
 
 async fn probe_upstream(state: &AppState) -> Result<(Vec<String>, String), String> {
-    let url = VALIDATE_TARGET.clone();
+    // ⭐ 必须与真实转发端点保持一致（ZEN_UPSTREAM），
+    // 不能用 VALIDATE_TARGET（那个是代理连通性探测目标，路径可能不同）。
+    let url = format!("{}/models", *ZEN_UPSTREAM);
     let ua = OPENCODE_UA.as_str();
 
     let direct = wreq::Client::builder()

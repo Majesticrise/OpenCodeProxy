@@ -1,6 +1,18 @@
 use std::{collections::HashMap, env, sync::LazyLock};
 use serde::{Deserialize, Serialize};
 
+/// 布尔型环境变量解析：`false` / `0` / `no` / `off` 视为 false，其余非空值视为 true，
+/// 未设置时返回 `default`。
+pub fn env_flag(key: &str, default: bool) -> bool {
+    match env::var(key) {
+        Ok(v) => {
+            let v = v.trim().to_ascii_lowercase();
+            !matches!(v.as_str(), "false" | "0" | "no" | "off" | "")
+        }
+        Err(_) => default,
+    }
+}
+
 /// 免费层走 /inference/openai/v1（2026-10-14 之后）
 pub static ZEN_UPSTREAM: LazyLock<String> = LazyLock::new(|| {
     env::var("ZEN_UPSTREAM")
@@ -172,7 +184,7 @@ impl RoutingConfig {
         }
         Self {
             mapping,
-            enable_fallback_chain: true,
+            enable_fallback_chain: env_flag("ROUTING_FALLBACK", true),
         }
     }
 

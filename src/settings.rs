@@ -88,12 +88,16 @@ impl RuntimeSettings {
     }
 
     /// 脱敏后的 API Key，用于 API 响应 / 前端展示。
+    /// 按字符切片，避免含非 ASCII 字符时 panic。
     pub fn masked_api_key(&self) -> Option<String> {
         self.api_key.as_ref().map(|k| {
-            if k.len() <= 8 {
+            let chars: Vec<char> = k.chars().collect();
+            if chars.len() <= 8 {
                 "***".to_string()
             } else {
-                format!("{}...{}", &k[..4], &k[k.len() - 4..])
+                let head: String = chars[..4].iter().collect();
+                let tail: String = chars[chars.len() - 4..].iter().collect();
+                format!("{}...{}", head, tail)
             }
         })
     }

@@ -104,22 +104,18 @@ async fn get_or_build_client(
         }
     }
     let c = b.build()?;
-    state.client_cache.insert(proxy.clone(), c.clone());
-    Ok(c)
+    // 用 entry API 收敛并发首次插入：两个请求同时未命中时，只保留先插入的那个 client，
+    // 后到的直接复用，避免多建一份连接池再被覆盖丢弃。
+    let entry = state.client_cache.entry(proxy.clone()).or_insert(c);
+    Ok(entry.clone())
 }
 
 async fn pick_unused_proxy(
     state: &AppState,
     tried: &std::collections::HashSet<String>,
 ) -> Option<String> {
-    for _ in 0..16 {
-        match state.pool.get_proxy().await {
-            Some(p) if !tried.contains(&p) => return Some(p),
-            Some(_) => continue,
-            None => return None,
-        }
-    }
-    None
+    // 直接在池内做排除过滤，避免「抽到已试过的代理」后反复空转重抽。
+    state.pool.get_proxy_excluding(tried).await
 }
 
 const MAX_SESSION_BINDINGS: usize = 10_000;
@@ -130,11 +126,21 @@ fn update_session_binding(
     proxy: Option<String>,
 ) {
     if bindings.len() >= MAX_SESSION_BINDINGS && !bindings.contains_key(session_id) {
+        // 淘汰一半而非清空：一次性 clear 会让所有活跃会话同时失去亲和性，
+        // 触发「惊群换代理」，在小代理池下会直接打穿成功率。
+        let victims: Vec<String> = bindings
+            .keys()
+            .take(bindings.len() / 2)
+            .cloned()
+            .collect();
         warn!(
-            "Session binding table reached {} entries; clearing to prevent unbounded growth",
-            MAX_SESSION_BINDINGS
+            "Session binding table reached {} entries; evicting {} oldest entries",
+            MAX_SESSION_BINDINGS,
+            victims.len()
         );
-        bindings.clear();
+        for k in victims {
+            bindings.remove(&k);
+        }
     }
     bindings.insert(session_id.to_string(), proxy);
 }
@@ -148,6 +154,8 @@ struct SseAgg {
     usage: Option<crate::metrics::UsageInfo>,
     id: String,
     model: String,
+    /// 上游给出的结束原因（length / content_filter 等），缺失时由聚合逻辑推断。
+    finish_reason: Option<String>,
 }
 
 /// 把一条已解析的 `data: {...}` 事件合并进聚合状态。
@@ -172,49 +180,57 @@ fn apply_sse_event(v: &serde_json::Value, agg: &mut SseAgg) {
         .get("choices")
         .and_then(|c| c.as_array())
         .and_then(|a| a.first())
-        .and_then(|c| c.get("delta"))
     {
-        if let Some(c) = delta.get("content").and_then(|c| c.as_str()) {
-            agg.content.push_str(c);
+        // 上游的 finish_reason 可能是 length / content_filter，必须保留，
+        // 否则客户端无法判断回答是否被截断。
+        if let Some(fr) = delta.get("finish_reason").and_then(|f| f.as_str()) {
+            if !fr.is_empty() {
+                agg.finish_reason = Some(fr.to_string());
+            }
         }
-        if let Some(rc) = delta.get("reasoning_content").and_then(|r| r.as_str()) {
-            agg.reasoning_content.push_str(rc);
-        }
-        if let Some(tc_arr) = delta.get("tool_calls").and_then(|t| t.as_array()) {
-            for tc in tc_arr {
-                let idx = tc.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
-                while agg.tool_calls.len() <= idx {
-                    agg.tool_calls.push(json!({
-                        "id": "",
-                        "type": "function",
-                        "function": { "name": "", "arguments": "" }
-                    }));
-                }
-                if let Some(cid) = tc.get("id").and_then(|i| i.as_str()) {
-                    if !cid.is_empty() {
-                        agg.tool_calls[idx]["id"] = json!(cid);
+        if let Some(delta) = delta.get("delta") {
+            if let Some(c) = delta.get("content").and_then(|c| c.as_str()) {
+                agg.content.push_str(c);
+            }
+            if let Some(rc) = delta.get("reasoning_content").and_then(|r| r.as_str()) {
+                agg.reasoning_content.push_str(rc);
+            }
+            if let Some(tc_arr) = delta.get("tool_calls").and_then(|t| t.as_array()) {
+                for tc in tc_arr {
+                    let idx = tc.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
+                    while agg.tool_calls.len() <= idx {
+                        agg.tool_calls.push(json!({
+                            "id": "",
+                            "type": "function",
+                            "function": { "name": "", "arguments": "" }
+                        }));
                     }
-                }
-                if let Some(name) = tc
-                    .get("function")
-                    .and_then(|f| f.get("name"))
-                    .and_then(|n| n.as_str())
-                {
-                    if !name.is_empty() {
-                        agg.tool_calls[idx]["function"]["name"] = json!(name);
+                    if let Some(cid) = tc.get("id").and_then(|i| i.as_str()) {
+                        if !cid.is_empty() {
+                            agg.tool_calls[idx]["id"] = json!(cid);
+                        }
                     }
-                }
-                if let Some(args) = tc
-                    .get("function")
-                    .and_then(|f| f.get("arguments"))
-                    .and_then(|a| a.as_str())
-                {
-                    let prev = agg.tool_calls[idx]["function"]["arguments"]
-                        .as_str()
-                        .unwrap_or("")
-                        .to_string();
-                    agg.tool_calls[idx]["function"]["arguments"] =
-                        json!(format!("{}{}", prev, args));
+                    if let Some(name) = tc
+                        .get("function")
+                        .and_then(|f| f.get("name"))
+                        .and_then(|n| n.as_str())
+                    {
+                        if !name.is_empty() {
+                            agg.tool_calls[idx]["function"]["name"] = json!(name);
+                        }
+                    }
+                    if let Some(args) = tc
+                        .get("function")
+                        .and_then(|f| f.get("arguments"))
+                        .and_then(|a| a.as_str())
+                    {
+                        let prev = agg.tool_calls[idx]["function"]["arguments"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_string();
+                        agg.tool_calls[idx]["function"]["arguments"] =
+                            json!(format!("{}{}", prev, args));
+                    }
                 }
             }
         }
@@ -239,7 +255,7 @@ fn merge_sse_line(line: &str, agg: &mut SseAgg) {
 
 async fn aggregate_sse_to_json(
     resp: wreq::Response,
-) -> Result<(Vec<u8>, Option<crate::metrics::UsageInfo>), String> {
+) -> Result<(Vec<u8>, Option<crate::metrics::UsageInfo>, bool), String> {
     let mut stream = resp.bytes_stream();
     let mut buf = Vec::<u8>::new();
     let mut agg = SseAgg::default();
@@ -277,10 +293,10 @@ async fn aggregate_sse_to_json(
         .unwrap_or_default()
         .as_secs();
 
-    let finish_reason = if !agg.tool_calls.is_empty() {
-        "tool_calls"
-    } else {
-        "stop"
+    let finish_reason = match agg.finish_reason.as_deref() {
+        Some(fr) if !fr.is_empty() => fr,
+        _ if !agg.tool_calls.is_empty() => "tool_calls",
+        _ => "stop",
     };
 
     let mut message = json!({ "role": "assistant", "content": agg.content });
@@ -303,21 +319,21 @@ async fn aggregate_sse_to_json(
         }],
         "usage": agg.usage
     });
-    if broke_midway {
-        response_json["x_upstream_broken"] = json!(true);
-    }
 
     let bytes = serde_json::to_vec(&response_json).map_err(|e| format!("serialize: {}", e))?;
-    Ok((bytes, agg.usage))
+    Ok((bytes, agg.usage, broke_midway))
 }
 
 /// 脱敏密钥用于日志：只显示前 7 位和后 4 位（`oc_sk_` 前缀保留）。
+/// 按字符而非字节切片，避免密钥含非 ASCII 字符时 panic（&s[..7] 会崩）。
 fn mask_key(key: &str) -> String {
-    if key.len() <= 11 {
-        "***".to_string()
-    } else {
-        format!("{}...{}", &key[..7], &key[key.len() - 4..])
+    let chars: Vec<char> = key.chars().collect();
+    if chars.len() <= 11 {
+        return "***".to_string();
     }
+    let head: String = chars[..7].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{}...{}", head, tail)
 }
 
 /// 上游永远以流式请求（免费层伪装要求），并确保 `stream_options.include_usage` 存在。
@@ -873,7 +889,48 @@ pub async fn chat_completions(
     );
 
     if !downstream_stream {
-        let (bytes, usage) = match aggregate_sse_to_json(resp).await {
+        // ⭐ 只有「上游确实是 SSE 且请求成功」才聚合成 chat.completion。
+        // 否则（例如直连兜底拿到 403/429/5xx 的普通 JSON 错误体）必须原样透传，
+        // 否则错误信息会被包装成一个 content 为空的成功响应，客户端完全看不出失败原因。
+        let upstream_is_sse = resp
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.to_ascii_lowercase().contains("event-stream"))
+            .unwrap_or(false);
+
+        if !upstream_is_sse || !status.is_success() {
+            let bytes = resp.bytes().await.unwrap_or_default();
+            state
+                .metrics
+                .active_requests
+                .fetch_add(1, Ordering::Relaxed);
+            let tracker = Arc::new(TrackerState::new(
+                request_start,
+                false,
+                status.as_u16(),
+                estimated_prompt,
+                meta.clone(),
+            ));
+            if !headers.contains_key(axum::http::header::CONTENT_TYPE) {
+                headers.insert(
+                    axum::http::header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                );
+            }
+            headers.remove(axum::http::header::CONTENT_LENGTH);
+            let mut response = Response::new(Body::from(bytes));
+            *response.status_mut() = status;
+            *response.headers_mut() = headers;
+            response.extensions_mut().insert(Arc::new(MetricsGuard {
+                metrics: state.metrics.clone(),
+                tracker,
+                db: Some(state.db.clone()),
+            }));
+            return response;
+        }
+
+        let (bytes, usage, broke_midway) = match aggregate_sse_to_json(resp).await {
             Ok(x) => x,
             Err(e) => {
                 return tracked_error_response(
@@ -910,6 +967,13 @@ pub async fn chat_completions(
         );
         if let Ok(cl) = HeaderValue::from_str(&bytes.len().to_string()) {
             headers.insert(axum::http::header::CONTENT_LENGTH, cl);
+        }
+        // 上游中途断流时用响应头标记，避免污染 chat.completion 的 schema
+        if broke_midway {
+            headers.insert(
+                axum::http::header::HeaderName::from_static("x-upstream-broken"),
+                HeaderValue::from_static("1"),
+            );
         }
         let mut response = Response::new(Body::from(bytes));
         *response.status_mut() = status;
@@ -978,6 +1042,12 @@ pub async fn chat_completions(
                     // 按完整行统计输出字符：SSE 可能把一行 JSON 或一个多字节字符拆在
                     // 相邻 chunk 里，逐 chunk 解 UTF-8 会整块丢失，先攒行再解析。
                     pending.extend_from_slice(&chunk);
+                    // 防御：上游（或被劫持的代理）持续返回不含换行的数据时，
+                    // pending 会无界增长。保留尾部 4KB 以容纳被切断的行。
+                    if pending.len() > 64 * 1024 {
+                        let cut = pending.len() - 4096;
+                        pending.drain(..cut);
+                    }
                     while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
                         let line_bytes: Vec<u8> = pending.drain(..=pos).collect();
                         let line = String::from_utf8_lossy(&line_bytes);

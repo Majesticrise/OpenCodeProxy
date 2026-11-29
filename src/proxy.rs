@@ -2,6 +2,7 @@ use crate::config::{MIN_POOL_SIZE, VALIDATE_TARGET};
 use crate::db::{extract_ip, now_secs, Db, IpInfo};
 use futures_util::stream::{self, StreamExt};
 use rand::seq::SliceRandom;
+use rand::Rng as _;
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
@@ -240,7 +241,14 @@ impl ProxyPool {
                         None
                     },
                     fail_count: r.fail_count,
-                    last_success: None,
+                    // 恢复最近成功时刻：get_proxy 的权重衰减依赖它，
+                    // 置 None 会让所有历史节点按「从未成功」处理，proven 优先失效。
+                    last_success: if r.last_success_unix > 0 {
+                        let age = (now_unix - r.last_success_unix).max(0) as u64;
+                        now_inst.checked_sub(Duration::from_secs(age))
+                    } else {
+                        None
+                    },
                     success_count: r.success_count,
                     ban_count: r.ban_count,
                     info: r.info,
@@ -516,6 +524,10 @@ impl ProxyPool {
     }
 
     async fn persist_verified_proxies(&self) {
+        // 启用 DB 时信誉与延迟已持久化在 SQLite，json 只会成为可能不一致的第二份副本。
+        if self.db.enabled() {
+            return;
+        }
         let now = Instant::now();
         let to_save: Vec<(String, f64)> = {
             let inner = self.inner.read().await;
@@ -546,7 +558,60 @@ impl ProxyPool {
         }
     }
 
+    /// 代理评分权重：成功数（带时间衰减）/ 失败惩罚。
+    /// - `success_count` 用 +1 平滑，避免 0 成功节点权重为 0 而永远拿不到流量；
+    /// - 最近成功越久权重越低（1 小时衰减一半），避免三个月前偶尔成功一次的节点
+    ///   与稳定工作的节点被等概率选中；
+    /// - `fail_count` / `ban_count` 直接做分母惩罚，风控过的节点优先级显著下降。
+    fn proxy_weight(p: &ProxyEntry, now: Instant) -> f64 {
+        let recency = match p.last_success {
+            Some(t) => {
+                let age_secs = now.saturating_duration_since(t).as_secs_f64();
+                1.0 / (1.0 + age_secs / 3600.0)
+            }
+            // 从未成功过：给一个很小的基础权重，靠探索概率获得机会
+            None => 0.05,
+        };
+        let success = (p.success_count as f64 + 1.0) * recency;
+        let penalty = 1.0 + p.fail_count as f64 + 3.0 * p.ban_count as f64;
+        success / penalty
+    }
+
+    /// 加权随机：权重为 0 的条目直接跳过。
+    fn weighted_pick<'a>(
+        candidates: &[&'a ProxyEntry],
+        now: Instant,
+        rng: &mut impl rand::Rng,
+    ) -> Option<&'a ProxyEntry> {
+        let weights: Vec<f64> = candidates
+            .iter()
+            .map(|p| Self::proxy_weight(p, now).max(0.0))
+            .collect();
+        let total: f64 = weights.iter().sum();
+        if total <= 0.0 {
+            return candidates.choose(rng).copied();
+        }
+        let mut needle = rng.gen::<f64>() * total;
+        for (p, w) in candidates.iter().zip(weights.iter()) {
+            needle -= *w;
+            if needle <= 0.0 {
+                return Some(*p);
+            }
+        }
+        candidates.last().copied()
+    }
+
+    /// 探索概率：始终留一部分流量给「尚未成功过」的节点，
+    /// 否则新节点永远积累不到 success_count，形成冷启动饥饿。
+    const EXPLORE_RATIO: f64 = 0.15;
+
     pub async fn get_proxy(&self) -> Option<String> {
+        self.get_proxy_excluding(&HashSet::new()).await
+    }
+
+    /// 带排除集合的代理选择：`tried` 中的 URL 不会被返回。
+    /// 调用方在重试循环里用它避免「反复抽到同一个已试过的代理」。
+    pub async fn get_proxy_excluding(&self, tried: &HashSet<String>) -> Option<String> {
         let inner = self.inner.read().await;
         let now = Instant::now();
         let mut rng = rand::thread_rng();
@@ -555,50 +620,37 @@ impl ProxyPool {
         let available: Vec<&ProxyEntry> = inner
             .proxies
             .iter()
-            .filter(|p| p.available(now) && entry_allowed(p, &filters))
+            .filter(|p| {
+                p.available(now) && entry_allowed(p, &filters) && !tried.contains(&p.url)
+            })
             .collect();
 
         if available.is_empty() {
             return None;
         }
 
-        // 「成功数优先」：只在历史成功过的节点里选；没有成功记录时，
-        // 在最快的前 15 个节点中冷启动盲选。
         let proven: Vec<&ProxyEntry> = available
             .iter()
             .copied()
             .filter(|p| p.success_count > 0)
             .collect();
+        let unproven: Vec<&ProxyEntry> = available
+            .iter()
+            .copied()
+            .filter(|p| p.success_count == 0)
+            .collect();
 
-        if !proven.is_empty() {
-            // proven 是 Vec<&ProxyEntry>，choose 返回 Option<&&ProxyEntry>，
-            // p.url.clone() 通过 auto-deref 得到 String。
-            return proven.choose(&mut rng).map(|p| p.url.clone());
+        // 探索：按比例把流量分给未验证节点；无未验证节点时退化为全量加权。
+        if !unproven.is_empty() && (proven.is_empty() || rng.gen::<f64>() < Self::EXPLORE_RATIO) {
+            return Self::weighted_pick(&unproven, now, &mut rng).map(|p| p.url.clone());
         }
 
-        // 冷启动盲选：优先在「已测速」（latency > 0，验证时实测过）的节点里挑。
-        // 排序键 = 实测延迟 + 风险惩罚（proxycheck risk 每 1 分折 0.01s，
-        // 未查询按中性 0.5s 计），让低风险节点优先获得真实流量。
-        let mut cold: Vec<&ProxyEntry> = {
-            let measured: Vec<&ProxyEntry> = available
-                .iter()
-                .copied()
-                .filter(|p| p.latency > 0.0)
-                .collect();
-            if measured.is_empty() {
-                available
-            } else {
-                measured
-            }
-        };
-        let risk_penalty = |p: &ProxyEntry| p.info.risk.map(|r| r as f64 * 0.01).unwrap_or(0.5);
-        cold.sort_by(|a, b| {
-            let ka = a.latency + risk_penalty(a);
-            let kb = b.latency + risk_penalty(b);
-            ka.partial_cmp(&kb).unwrap_or(std::cmp::Ordering::Equal)
-        });
-        let limit = std::cmp::min(15, cold.len());
-        cold[..limit].choose(&mut rng).map(|p| p.url.clone())
+        if !proven.is_empty() {
+            return Self::weighted_pick(&proven, now, &mut rng).map(|p| p.url.clone());
+        }
+
+        // 兜底：全部节点加权（理论上走不到，上面已覆盖 proven/unproven 两种情况）
+        Self::weighted_pick(&available, now, &mut rng).map(|p| p.url.clone())
     }
     /// 检查某个 URL 对应的代理当前是否可用（存在于池中且未处于冷却）。
     /// 用于 session → 代理绑定的可用性判定。
@@ -765,7 +817,13 @@ impl ProxyPool {
             inner
                 .proxies
                 .iter()
-                .filter(|p| p.info.country.is_none() && p.info.risk.is_none())
+                // 只富化能解析出 IP 的节点：域名形式的代理 extract_ip 返回 None，
+                // 若不排除会被每轮 enrich 反复捞出来空跑。
+                .filter(|p| {
+                    p.info.country.is_none()
+                        && p.info.risk.is_none()
+                        && extract_ip(&p.url).is_some()
+                })
                 .map(|p| p.url.clone())
                 .collect()
         };
@@ -1072,5 +1130,51 @@ mod tests {
         assert!(entry_allowed(&e, &f3), "等于上限应放行");
         e.info.risk = None;
         assert!(entry_allowed(&e, &f3), "未评分不受限");
+    }
+
+    #[test]
+    fn proxy_weight_prefers_reliable_and_recent() {
+        let now = Instant::now();
+        let mut good = ProxyEntry::new("http://1.1.1.1:80".into(), 0.1);
+        good.success_count = 50;
+        good.last_success = Some(now);
+        good.fail_count = 0;
+
+        // 碰巧成功过一次、且是三天前的节点
+        let mut flaky = ProxyEntry::new("http://2.2.2.2:80".into(), 0.1);
+        flaky.success_count = 1;
+        flaky.last_success = Some(now - Duration::from_secs(3 * 86400));
+
+        // 成功很多但被风控过的节点，惩罚应显著拉低权重
+        let mut banned = ProxyEntry::new("http://3.3.3.3:80".into(), 0.1);
+        banned.success_count = 50;
+        banned.last_success = Some(now);
+        banned.ban_count = 20;
+
+        let w_good = ProxyPool::proxy_weight(&good, now);
+        let w_flaky = ProxyPool::proxy_weight(&flaky, now);
+        let w_banned = ProxyPool::proxy_weight(&banned, now);
+
+        assert!(w_good > w_flaky * 10.0, "稳定节点权重应远高于偶发节点");
+        assert!(w_good > w_banned, "被风控节点权重应低于健康节点");
+        assert!(w_flaky > 0.0, "从未/偶发成功的节点仍需有非零权重");
+    }
+
+    #[test]
+    fn weighted_pick_only_returns_candidates() {
+        let now = Instant::now();
+        let mut a = ProxyEntry::new("http://1.1.1.1:80".into(), 0.1);
+        a.success_count = 5;
+        a.last_success = Some(now);
+        let mut b = ProxyEntry::new("http://2.2.2.2:80".into(), 0.1);
+        b.success_count = 1;
+        b.last_success = Some(now);
+
+        let candidates = vec![&a, &b];
+        let mut rng = rand::thread_rng();
+        for _ in 0..200 {
+            let picked = ProxyPool::weighted_pick(&candidates, now, &mut rng).unwrap();
+            assert!(picked.url == a.url || picked.url == b.url);
+        }
     }
 }

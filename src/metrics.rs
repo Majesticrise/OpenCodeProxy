@@ -222,6 +222,8 @@ impl MetricsStore {
 
     pub fn record(&self, metric: RequestMetric) {
         // 1) 更新窗口（用于 p95, per_minute, endpoints）
+        // 注意锁顺序：requests → cache。snapshot() 的顺序是 cache → compute_lock
+        // → totals → requests，两者不重叠，因此不会形成环。改动时务必保持这一点。
         {
             let mut reqs = self.requests.lock().unwrap();
             reqs.push_back(metric.clone());
@@ -314,6 +316,18 @@ impl MetricsStore {
             per_minute.into_iter().collect();
         per_minute_vec.sort_by_key(|x| x.0);
 
+        // ── 窗口内成功率（与 totals 的跨重启累计成功率严格区分）──
+        let window_total = reqs.len() as u64;
+        let window_success = reqs
+            .iter()
+            .filter(|r| (200..400).contains(&r.status))
+            .count() as u64;
+        let success_rate_window = if window_total > 0 {
+            (window_success as f64 / window_total as f64) * 100.0
+        } else {
+            0.0
+        };
+
         // ── 累计数字：直接用 totals ──
         let success_rate = if totals.total_requests > 0 {
             (totals.success_count as f64 / totals.total_requests as f64) * 100.0
@@ -329,6 +343,7 @@ impl MetricsStore {
         MetricsSnapshot {
             total_requests: totals.total_requests,
             success_rate,
+            success_rate_window,
             p95_latency: p95,
             active_requests: self.active_requests.load(Ordering::Relaxed),
             active_streams: self.active_streams.load(Ordering::Relaxed),
@@ -352,7 +367,10 @@ impl Drop for MetricsStore {
 #[derive(Serialize, Clone)]
 pub struct MetricsSnapshot {
     pub total_requests: u64,
+    /// 跨重启累计成功率（自建库以来的总量口径）。
     pub success_rate: f64,
+    /// 最近 1 小时窗口内的成功率（无样本时为 0）。
+    pub success_rate_window: f64,
     pub p95_latency: u64,
     pub active_requests: u64,
     pub active_streams: u64,
